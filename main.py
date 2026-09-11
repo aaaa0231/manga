@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 # 設定
 # -------------------------------------------------------
 ORIGIN = "https://mangarw.com"
+anime = "https;//anitube.pro"
 
 # -------------------------------------------------------
 # 広告抹殺パターン設定

@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 # -------------------------------------------------------
 # 設定
 # -------------------------------------------------------
-ORIGIN = "https://mangarw.com"
+ORIGIN = "https://soraraw.com"
 soraraw = "https://soraraw.com"
 
 # -------------------------------------------------------

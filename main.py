@@ -1,20 +1,19 @@
-from contextlib import asynccontextmanager
 import re
-
-import httpx
+import urllib.parse
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
+import httpx
 
-# -------------------------------------------------------
-# 設定
-# -------------------------------------------------------
-ORIGIN = "https://soraraw.com"
-soraraw = "https://soraraw.com"
+# ==========================================
+# 1. 基本設定
+# ==========================================
+SITES = {
+    "mangarw": "https://soraraw.com",
+    "soraraw": "https://soraraw.com",
+}
+DEFAULT_SITE = "mangarw"
 
-# -------------------------------------------------------
-# 広告抹殺パターン設定
-# (参考: ねむ様)
-# -------------------------------------------------------
 AD_DOMAINS = [
     "universityshocksooner.com",
     "adexchangerapid.com",
@@ -24,256 +23,287 @@ AD_DOMAINS = [
     "vntsm.com",
 ]
 
-# -------------------------------------------------------
-# アプリ起動 / 終了時に httpx クライアントを管理
-# -------------------------------------------------------
-class Core:
-    http_client: httpx.AsyncClient | None = None
+_SKIP_HEADERS = {
+    "content-encoding",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "content-security-policy",
+    "host",
+}
 
-core = Core()
+CHALLENGE_MARKERS = (
+    "cf-browser-verification",
+    "challenge-platform",
+    "just a moment",
+    "セキュリティ検証",
+    "悪意のあるボットから保護",
+)
+
+# ==========================================
+# 2. 広告・ポップアップ完全抹殺スクリプト
+# ==========================================
+ANTI_REDIRECT_SCRIPT = """
+<style>
+[class*="ad-"], [class*="ad_"], [id*="ad-"], [id*="ad_"],
+[class*="banner"], [id*="banner"], [class*="pop-"], [class*="popup"],
+div[style*="z-index: 2147483647"], div[style*="z-index: 99999"],
+iframe[src*="about:blank"], iframe:not([src]) {
+    display: none !important;
+    visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+}
+</style>
+<script>
+(function() {
+    'use strict';
+    window.open = function() { return null; };
+    const originalCreateElement = document.createElement.bind(document);
+    document.createElement = function(tagName, options) {
+        const el = originalCreateElement(tagName, options);
+        if (tagName.toLowerCase() === 'script') {
+            const originalSetAttribute = el.setAttribute.bind(el);
+            el.setAttribute = function(name, value) {
+                if (name.toLowerCase() === 'src' && value.includes('http') && !value.includes(location.host)) return;
+                return originalSetAttribute(name, value);
+            };
+        }
+        return el;
+    };
+    setInterval(() => {
+        document.querySelectorAll('a[target="_blank"]').forEach(a => a.removeAttribute('target'));
+        document.querySelectorAll('[onclick]').forEach(el => {
+            const attr = el.getAttribute('onclick');
+            if (attr && (attr.includes('window.open') || attr.includes('location'))) el.removeAttribute('onclick');
+        });
+    }, 500);
+})();
+</script>
+"""
+
+# ==========================================
+# 3. HTTPクライアント起動設定
+# ==========================================
+client = httpx.AsyncClient(
+    limits=httpx.Limits(max_keepalive_connections=50, max_connections=100)
+)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    core.http_client = httpx.AsyncClient(timeout=30.0, follow_redirects=True)
     yield
-    await core.http_client.aclose()
+    await client.aclose()
 
 
 app = FastAPI(lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# ==========================================
+# 4. 判定・HTML・URL書き換え処理
+# ==========================================
+def is_security_challenge(html: str, status_code: int) -> bool:
+    lowered = html.lower()
+    if status_code in (403, 429, 503) and any(m in lowered for m in CHALLENGE_MARKERS):
+        return True
+    return "セキュリティ検証の実行" in html and "web サイトに接続できません" in html
 
-# -------------------------------------------------------
-# 除外するレスポンスヘッダー
-# -------------------------------------------------------
-_SKIP_HEADERS = {"content-encoding", "content-length", "transfer-encoding", "connection", "content-security-policy"}
 
-# -------------------------------------------------------
-# 画像 URL を /imgproxy/ 経由に書き換える
-# -------------------------------------------------------
-
-# 画像拡張子にマッチするパターン（URL に含まれていれば画像とみなす）
-_IMG_EXT_RE = re.compile(
-    r'https?://[^\s"\')\]>]+\.(?:webp|jpe?g|png|gif|svg|avif|bmp|ico)(?:[?#][^\s"\')\]>]*)?',
-    re.IGNORECASE,
-)
-
-# srcset の各エントリ: "url [descriptor], url [descriptor], ..."
-_SRCSET_ENTRY_RE = re.compile(r'(https?://[^\s,]+)', re.IGNORECASE)
-
-# CSS url(...)
-_CSS_URL_RE = re.compile(
-    r'url\(\s*(["\']?)(https?://[^\s"\')\]>]+\.(?:webp|jpe?g|png|gif|svg|avif|bmp|ico)[^\s"\')\]>]*)\1\s*\)',
-    re.IGNORECASE,
-)
+def build_challenge_fallback(site_key: str, target_url: str) -> str:
+    alt_links = "".join(
+        f'<li><a href="/{key}/">{key} 側へ切り替える</a></li>'
+        for key in SITES
+        if key != site_key
+    )
+    return f"""<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<title>表示できません</title>
+<body style="font-family: sans-serif; padding: 2rem; line-height: 1.6;">
+  <h2>{site_key} はプロキシ経由のセキュリティ検証を通過できませんでした</h2>
+  <p>サーバー側からのアクセスがブロックされています。以下をお試しください。</p>
+  <ul>
+    <li><a href="{target_url}" target="_blank" rel="noopener noreferrer">元サイトを直接開く</a></li>
+    {alt_links}
+  </ul>
+</body>
+</html>"""
 
 
 def _to_imgproxy(url: str) -> str:
-    """絶対 URL を /imgproxy/{host+path} に変換。https?:// は落とす。すでに /imgproxy/ なら変えない。"""
     if "/imgproxy/" in url:
         return url
-    stripped = re.sub(r'^https?://', '', url)
+    for ad in AD_DOMAINS:
+        if ad in url:
+            return "about:blank"
+    stripped = re.sub(r"^https?://", "", url)
     return f"/imgproxy/{stripped}"
 
 
-def _rewrite_srcset(srcset: str) -> str:
-    """srcset 属性値内の各 URL を /imgproxy/ 経由に書き換える。"""
-    def replace_url(m: re.Match) -> str:
-        return _to_imgproxy(m.group(1))
-    return _SRCSET_ENTRY_RE.sub(replace_url, srcset)
-
-
 def remove_ads(html: str) -> str:
-    """
-    HTML 文字列中の広告コードを物理削除・無効化する。
-    """
+    html = re.sub(
+        r'<meta[^>]*http-equiv=["\']?refresh["\']?[^>]*>',
+        "",
+        html,
+        flags=re.IGNORECASE,
+    )
     for domain in AD_DOMAINS:
         escaped = re.escape(domain)
         html = re.sub(
-            r'<script[^>]*' + escaped + r'[^>]*>.*?</script>',
-            '',
+            r"<script[^>]*" + escaped + r"[^>]*>.*?</script>",
+            "",
+            html,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        html = re.sub(
+            r"<iframe[^>]*" + escaped + r"[^>]*>.*?</iframe>",
+            "",
             html,
             flags=re.IGNORECASE | re.DOTALL,
         )
 
-    html = re.sub(
-        r'<a[^>]*adexchangerapid\.com[^>]*>.*?</a>',
-        '',
-        html,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-
-    for domain in AD_DOMAINS:
-        escaped = re.escape(domain)
-        html = re.sub(escaped, 'localhost', html, flags=re.IGNORECASE)
-
+    if "<head>" in html.lower():
+        html = re.sub(
+            r"(<head>)",
+            rf"\1\n{ANTI_REDIRECT_SCRIPT}",
+            html,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    else:
+        html = ANTI_REDIRECT_SCRIPT + html
     return html
 
 
-def rewrite_img_urls(html: str) -> str:
-    """
-    HTML 文字列中の画像 URL をすべて /imgproxy/ 経由に書き換える。
-    """
-    def rewrite_src(m: re.Match) -> str:
+def rewrite_html(html: str, site_key: str, origin: str) -> str:
+    html = re.sub(re.escape(origin), f"/{site_key}", html, flags=re.IGNORECASE)
+
+    def rewrite_href(m):
+        quote, path = m.group(1), m.group(2)
+        if any(
+            path.startswith(p)
+            for p in ["//", "http:", "https:", "javascript:", "data:", "#"]
+        ):
+            return m.group(0)
+        if path.startswith(f"/{site_key}/") or path == f"/{site_key}":
+            return m.group(0)
+        return f"href={quote}/{site_key}{path}{quote}"
+
+    html = re.sub(r'href=(["\'])(/[^"\']*)\1', rewrite_href, html, flags=re.IGNORECASE)
+
+    def rewrite_src(m):
         attr, quote, url = m.group(1), m.group(2), m.group(3)
         if url.startswith("data:") or "/imgproxy/" in url:
             return m.group(0)
-        return f'{attr}={quote}{_to_imgproxy(url)}{quote}'
+        return f"{attr}={quote}{_to_imgproxy(url)}{quote}"
 
     html = re.sub(
-        r'(src)=(["\'])(https?://[^\s"\']+\.(?:webp|jpe?g|png|gif|svg|avif|bmp|ico)[^\s"\']*)\2',
+        r'(src|data-src|data-lazy-src)=(["\'])(https?://[^\s"\']+\.(?:webp|jpe?g|png|gif|avif)[^\s"\']*)\2',
         rewrite_src,
         html,
         flags=re.IGNORECASE,
     )
-
-    html = re.sub(
-        r'(data-(?:src|lazy-src|original|bg))=(["\'])(https?://[^\s"\']+\.(?:webp|jpe?g|png|gif|svg|avif|bmp|ico)[^\s"\']*)\2',
-        rewrite_src,
-        html,
-        flags=re.IGNORECASE,
-    )
-
-    def rewrite_srcset_attr(m: re.Match) -> str:
-        attr, quote, val = m.group(1), m.group(2), m.group(3)
-        return f'{attr}={quote}{_rewrite_srcset(val)}{quote}'
-
-    html = re.sub(
-        r'((?:data-)?srcset)=(["\'])([^"\']+)\2',
-        rewrite_srcset_attr,
-        html,
-        flags=re.IGNORECASE,
-    )
-
-    def rewrite_css_url(m: re.Match) -> str:
-        quote, url = m.group(1), m.group(2)
-        if url.startswith("data:") or "/imgproxy/" in url:
-            return m.group(0)
-        return f'url({quote}{_to_imgproxy(url)}{quote})'
-
-    html = _CSS_URL_RE.sub(rewrite_css_url, html)
-
     return html
 
 
-# -------------------------------------------------------
-# /imgproxy/{image_url}  — 画像リバースプロキシ
-# -------------------------------------------------------
+# ==========================================
+# 5. ルーティング
+# ==========================================
+@app.get("/")
+async def root():
+    return RedirectResponse(f"/{DEFAULT_SITE}/")
+
+
 @app.get("/imgproxy/{image_url:path}")
-async def imgproxy(image_url: str, request: Request):
-    image_url = image_url.replace("https%3A//", "https://").replace("http%3A//", "http://")
+async def imgproxy(image_url: str):
+    if any(ad in image_url for ad in AD_DOMAINS):
+        return Response("Blocked", status_code=404)
+
+    image_url = image_url.replace("https%3A//", "https://").replace(
+        "http%3A//", "http://"
+    )
     if not image_url.startswith("http"):
         image_url = "https://" + image_url
-
-    proxy_headers = {
-        "User-Agent": request.headers.get("user-agent", "Mozilla/5.0"),
-        "Accept":     request.headers.get("accept", "image/webp,image/*,*/*"),
-        "Referer":    ORIGIN + "/",
-    }
-
-    try:
-        res = await core.http_client.get(image_url, headers=proxy_headers)
-        res_headers = {k: v for k, v in res.headers.items() if k.lower() not in _SKIP_HEADERS}
-        res_headers["Access-Control-Allow-Origin"] = "*"
-        res_headers["Cache-Control"] = "public, max-age=86400"
-        return Response(
-            content=res.content,
-            status_code=res.status_code,
-            headers=res_headers,
-            media_type=res.headers.get("content-type", "image/webp"),
-        )
-    except Exception as e:
-        print(f"imgproxy error: {e}")
-        return Response(status_code=502, content=b"imgproxy failed")
+    encoded_url = urllib.parse.quote(image_url, safe="")
+    google_url = (
+        "https://images1-focus-opensocial.googleusercontent.com/gadgets/proxy"
+        f"?container=focus&refresh=31536000&url={encoded_url}"
+    )
+    return RedirectResponse(google_url)
 
 
-# -------------------------------------------------------
-# /{full_path}  — 汎用リバースプロキシ
-#   HTML レスポンスの場合は画像 URL を /imgproxy/ 経由に書き換える。
-# -------------------------------------------------------
-@app.api_route("/{full_path:path}", methods=["GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE"])
-async def proxy(request: Request, full_path: str):
-    raw_path = request.scope.get("raw_path", b"").decode("utf-8", errors="replace")
-    url = f"{ORIGIN}{raw_path}"
-    if request.url.query:
-        url += f"?{request.url.query}"
-
-    # 1. ブラウザから届いたアクセス元 (Referer) のドメインを ORIGIN に書き換えて偽装する
-    client_referer = request.headers.get("referer", "")
-    if client_referer:
-        client_host = request.headers.get("host", "")
-        fake_referer = client_referer.replace(f"https://{client_host}", ORIGIN).replace(f"http://{client_host}", ORIGIN)
+@app.api_route("/{path:path}", methods=["GET", "POST", "HEAD"])
+async def site_proxy(request: Request, path: str):
+    segments = path.split("/", 1)
+    first_seg = segments[0]
+    if first_seg in SITES:
+        site_key = first_seg
+        target_path = "/" + (segments[1] if len(segments) > 1 else "")
     else:
-        fake_referer = f"{ORIGIN}/"
+        site_key = DEFAULT_SITE
+        target_path = "/" + path
 
-    # 2. 相手サーバー（WAFやボット対策）をすり抜けるためのヘッダーを構築
-    proxy_headers = {
-        "Host":              ORIGIN.replace("https://", "").replace("http://", ""),
-        "X-Forwarded-Host":  request.headers.get("host", ""),
-        "X-Forwarded-Proto": "https",
-        "User-Agent":        request.headers.get("user-agent", "Mozilla/5.0"),
-        "Accept":            request.headers.get("accept", "*/*"),
-        "Accept-Language":   request.headers.get("accept-language", "ja,en-US;q=0.9,en;q=0.8"),
-        "Cookie":            request.headers.get("cookie", ""),
-        "Referer":           fake_referer,
-        "Origin":            ORIGIN,
-    }
+    origin = SITES[site_key]
+    query = request.url.query
+    target_url = f"{origin}{target_path}" + (f"?{query}" if query else "")
 
-    # 3. POST通信やAjax(非同期通信)に必要なヘッダーがあればそのまま転送する
-    for header_name in ["content-type", "x-requested-with", "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site"]:
-        if header_name in request.headers:
-            proxy_headers[header_name.title()] = request.headers[header_name]
+    req_headers = {}
+    for k, v in request.headers.items():
+        if k.lower() not in _SKIP_HEADERS and k.lower() != "accept-encoding":
+            req_headers[k] = v
+    req_headers["Host"] = urllib.parse.urlparse(origin).netloc
+    req_headers["Referer"] = f"{origin}/"
+    req_headers["Accept-Encoding"] = "gzip, deflate"
 
-    body = None
-    if request.method not in ("GET", "HEAD"):
-        body = await request.body()
+    body = await request.body() if request.method in ["POST", "PUT"] else None
 
     try:
-        res = await core.http_client.request(
+        res = await client.request(
             method=request.method,
-            url=url,
-            headers=proxy_headers,
+            url=target_url,
+            headers=req_headers,
             content=body,
+            follow_redirects=False,
+            timeout=20.0,
         )
+    except Exception as e:
+        return Response(f"Proxy Error: {str(e)}", status_code=502)
 
-        content_type = res.headers.get("content-type", "")
-        res_headers = {k: v for k, v in res.headers.items() if k.lower() not in _SKIP_HEADERS}
-        res_headers["Access-Control-Allow-Origin"] = "*"
-        res_headers["Access-Control-Allow-Credentials"] = "true"
+    if res.status_code in (301, 302, 303, 307, 308):
+        loc = res.headers.get("location", "")
+        if any(ad in loc for ad in AD_DOMAINS):
+            return RedirectResponse(f"/{site_key}/")
+        if loc.startswith("http"):
+            loc = loc.replace(origin, f"/{site_key}")
+        elif loc.startswith("/") and not loc.startswith(f"/{site_key}/"):
+            loc = f"/{site_key}{loc}"
+        return RedirectResponse(loc, status_code=res.status_code)
 
-        # HTML レスポンスのみ広告削除 + 画像 URL を書き換える
-        if "text/html" in content_type:
-            html = res.text
-            html = remove_ads(html)
-            html = rewrite_img_urls(html)
+    res_headers = {
+        k: v for k, v in res.headers.items() if k.lower() not in _SKIP_HEADERS
+    }
+    content_type = res.headers.get("content-type", "")
+
+    if "text/html" in content_type.lower():
+        html = res.text
+        if is_security_challenge(html, res.status_code):
+            fallback_html = build_challenge_fallback(site_key, target_url)
             return Response(
-                content=html.encode("utf-8"),
-                status_code=res.status_code,
-                headers=res_headers,
-                media_type=content_type,
+                content=fallback_html.encode("utf-8"),
+                status_code=502,
+                media_type="text/html",
             )
-
+        html = remove_ads(html)
+        html = rewrite_html(html, site_key, origin)
         return Response(
-            content=res.content,
+            content=html.encode("utf-8"),
             status_code=res.status_code,
             headers=res_headers,
-            media_type=content_type,
+            media_type="text/html",
         )
 
-    except Exception as e:
-        print(f"Proxy error: {e}")
-        return Response(status_code=502, content=b"Worker connection failed")
-
-
-# -------------------------------------------------------
-# 直接実行
-# -------------------------------------------------------
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8080, reload=True)
+    return Response(
+        content=res.content,
+        status_code=res.status_code,
+        headers=res_headers,
+        media_type=content_type or "application/octet-stream",
+    )
